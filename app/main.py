@@ -123,10 +123,12 @@ def root() -> dict[str, Any]:
         "demo_order": [
             "POST /api/v1/drill/self-test",
             "GET /api/v1/status",
+            "GET /api/v1/drill/emfile-snapshot (empty until first EMFILE)",
             "POST /api/v1/drill/exhaust",
             "POST /api/v1/probe",
             "GET /api/v1/metrics/emfile",
             "POST /api/v1/drill/release",
+            "GET /api/v1/drill/emfile-snapshot (frozen pre-release occupancy)",
             "POST /api/v1/probe with expect_echo=true",
         ],
         "echo_endpoint_from_host": f"{ADVERTISED_ECHO_HOST}:{ADVERTISED_ECHO_PORT}",
@@ -164,6 +166,7 @@ def emfile_metric(request: Request) -> dict[str, Any]:
     controller = controller_or_503(request)
     status = worker_call(controller, "status")
     metrics = status["metrics"]
+    snapshot = status.get("emfile_snapshot")
     return {
         "pid": status["pid"],
         "emfile_total": metrics["emfile_total"],
@@ -173,7 +176,43 @@ def emfile_metric(request: Request) -> dict[str, Any]:
         "reaped_after_emfile_total": metrics["reaped_after_emfile_total"],
         "open_sample_files": status["open_sample_files"],
         "fd_table_full": status["fd_table_full"],
+        "emfile_snapshot_available": status.get("emfile_snapshot_available", False),
+        "has_snapshot": status.get("has_emfile_snapshot", False),
+        "snapshot": snapshot,
     }
+
+
+@app.get("/api/v1/drill/emfile-snapshot", tags=["metrics"])
+@app.get("/api/v1/drill/snapshot", include_in_schema=False)
+@app.get("/api/v1/drill/occupancy-snapshot", include_in_schema=False)
+@app.get("/api/v1/drill/fd-occupancy", include_in_schema=False)
+@app.get("/api/v1/drill/emfile", include_in_schema=False)
+@app.get("/api/v1/metrics/emfile/snapshot", include_in_schema=False)
+@app.get("/api/v1/metrics/emfile-snapshot", include_in_schema=False)
+@app.get("/api/v1/metrics/fd-snapshot", include_in_schema=False)
+@app.get("/api/v1/metrics/occupancy", include_in_schema=False)
+@app.get("/api/v1/emfile-snapshot", include_in_schema=False)
+@app.get("/api/v1/emfile/snapshot", include_in_schema=False)
+@app.get("/api/v1/fd-snapshot", include_in_schema=False)
+@app.get("/api/v1/fd/snapshot", include_in_schema=False)
+@app.get("/api/v1/fd-occupancy", include_in_schema=False)
+@app.get("/api/v1/fds/snapshot", include_in_schema=False)
+@app.get("/api/emfile-snapshot", include_in_schema=False)
+@app.get("/api/emfile/snapshot", include_in_schema=False)
+@app.get("/api/fd-snapshot", include_in_schema=False)
+@app.get("/api/occupancy", include_in_schema=False)
+@app.get("/api/snapshot", include_in_schema=False)
+def emfile_snapshot(request: Request) -> dict[str, Any]:
+    """Latest frozen FD occupancy from a real normal-accept EMFILE.
+
+    Returns ``available=false`` ("暂无记录") until the first ordinary
+    ``accept(2)`` failure with EMFILE in the current echo process.  The
+    snapshot is captured before the reserved descriptor is spent and stays
+    unchanged after sample release or peer disconnect; only the next normal
+    accept EMFILE replaces it.
+    """
+    controller = controller_or_503(request)
+    return worker_call(controller, "emfile_snapshot")
 
 
 @app.post("/api/v1/drill/exhaust", tags=["drill"])

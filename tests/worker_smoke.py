@@ -96,8 +96,18 @@ def main() -> int:
         print("ready:", json.dumps(ready, indent=2))
         port = ready["port"]
         tid = ready["accept_thread_tid"]
+        nofile_soft = int(ready["rlimit_nofile"]["soft"])
+
+        # Fresh process: no EMFILE snapshot record yet ("暂无记录").
+        empty_snap = send(proc, {"id": "snap-empty", "cmd": "emfile_snapshot"})
+        print("snapshot before first EMFILE:", json.dumps(empty_snap, ensure_ascii=False))
+        assert empty_snap["ok"]
+        assert empty_snap["available"] is False
+        assert empty_snap["snapshot"] is None
+        assert "暂无" in empty_snap["message"]
 
         old = socket.create_connection(("127.0.0.1", port), timeout=2)
+        old_peer_port = old.getsockname()[1]
         assert wait_echo(old, b"before-exhaust\n") == b"before-exhaust\n"
         print("old connection echo before exhaustion: OK")
 
@@ -124,6 +134,46 @@ def main() -> int:
         print("emfile_total:", emfile)
         assert emfile >= 1, status
 
+        snap_resp = send(proc, {"id": "snap-1", "cmd": "emfile_snapshot"})
+        assert snap_resp["ok"], snap_resp
+        assert snap_resp["available"] is True, snap_resp
+        snap1 = snap_resp["snapshot"]
+        details = snap1["details"]
+        print(
+            "snapshot #%s: total=%s categories=%s enumeration=%s"
+            % (
+                snap1["sequence"],
+                snap1["occupied_total"],
+                snap1["category_counts"],
+                snap1["enumeration"],
+            )
+        )
+        assert snap1["occupied_total"] == len(details)
+        assert snap1["occupied_total"] == nofile_soft == len(details)
+        cats = {"sample_log": 0, "echo_connection": 0, "other": 0}
+        for entry in details:
+            cats[entry["category"]] += 1
+            if entry["category"] == "sample_log":
+                assert entry["path"], entry
+                assert Path(entry["path"]).name.startswith("sample-"), entry
+            elif entry["category"] == "echo_connection":
+                assert entry["peer"], entry
+        assert snap1["category_counts"] == cats
+        assert cats["sample_log"] >= 1, cats
+        peer_ports = [
+            e.get("peer_port")
+            for e in details
+            if e["category"] == "echo_connection"
+        ]
+        assert old_peer_port in peer_ports, (old_peer_port, peer_ports)
+        rescue_fd = snap1["rescue_fd_at_capture"]
+        assert any(
+            e["fd"] == rescue_fd and e["category"] == "other" for e in details
+        ), "reserved FD must be part of the pre-rescue snapshot"
+        sample_paths_at_fault = [
+            e["path"] for e in details if e["category"] == "sample_log"
+        ]
+
         cpu0 = thread_cpu(proc.pid, tid)
         time.sleep(1.0)
         cpu1 = thread_cpu(proc.pid, tid)
@@ -131,9 +181,29 @@ def main() -> int:
         print(f"accept thread CPU over idle fault second: {burn*1000:.1f} ms")
         assert burn < 0.05, burn
 
+        # Disconnect the labeled peer, then release every sample descriptor.
+        old.close()
+        time.sleep(0.15)  # let the echo thread reap the peer FD/registry entry
+
         released = send(proc, {"id": "release", "cmd": "release_samples"})
         print("release:", released["closed_sample_files"], "files")
         assert released["ok"]
+
+        snap_after = send(proc, {"id": "snap-after", "cmd": "emfile_snapshot"})
+        assert snap_after["available"] is True
+        snap_frozen = snap_after["snapshot"]
+        assert snap_frozen == snap1, "snapshot must stay frozen without a new EMFILE"
+        assert [
+            e["path"]
+            for e in snap_frozen["details"]
+            if e["category"] == "sample_log"
+        ] == sample_paths_at_fault
+        assert any(
+            e["category"] == "echo_connection"
+            and e.get("peer_port") == old_peer_port
+            for e in snap_frozen["details"]
+        ), "frozen snapshot must retain the disconnected peer label"
+        print("snapshot survived sample release and peer disconnect: OK")
 
         new = socket.create_connection(("127.0.0.1", port), timeout=2)
         payload = f"after-release-{time.time()}".encode()
@@ -141,7 +211,22 @@ def main() -> int:
         new.close()
         print("new connection echo after release: OK")
 
-        old.close()
+        # A second ordinary-accept EMFILE must replace the stored snapshot.
+        result2 = send(proc, {"id": "exhaust2", "cmd": "exhaust"})
+        assert result2["ok"], result2
+        assert result2["fd_table_full"], result2
+        outcome2, elapsed2 = probe_eof(port, timeout=1.0)
+        assert outcome2 in ("eof", "reset"), (outcome2, elapsed2)
+        assert elapsed2 <= 1.0, elapsed2
+        snap2_resp = send(proc, {"id": "snap-2", "cmd": "emfile_snapshot"})
+        snap2 = snap2_resp["snapshot"]
+        assert snap2["sequence"] > snap1["sequence"], (snap1["sequence"], snap2)
+        assert snap2["captured_at_unix"] >= snap1["captured_at_unix"]
+        assert snap2 != snap1
+        print(f"snapshot replaced by next normal accept EMFILE (#{snap2['sequence']}): OK")
+        released2 = send(proc, {"id": "release2", "cmd": "release_samples"})
+        assert released2["ok"]
+
         print("WORKER SELFTEST PASSED")
         return 0
     finally:

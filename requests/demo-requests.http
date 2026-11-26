@@ -13,6 +13,9 @@ GET {{api}}/api/v1/status
 ### 3. Initial real accept(2) EMFILE counter
 GET {{api}}/api/v1/metrics/emfile
 
+### 3a. EMFILE occupancy snapshot before the first EMFILE: expect available=false / "暂无记录"
+GET {{api}}/api/v1/drill/emfile-snapshot
+
 ### 3b. Optional one-request server-side full scenario
 POST {{api}}/api/v1/drill/self-test
 
@@ -34,11 +37,22 @@ Content-Type: application/json
 ### 7. Query actual EMFILE count during the fault
 GET {{api}}/api/v1/metrics/emfile
 
+### 7b. Occupancy snapshot captured at the real accept(2) EMFILE
+###     (error time, occupied_total, per-FD details: sample_log paths,
+###     echo_connection peers, everything else category="other")
+GET {{api}}/api/v1/drill/emfile-snapshot
+
 ### 8. Confirm accept thread is not burning CPU while idle in select()
 GET {{api}}/api/v1/drill/accept-loop-check?seconds=1.0
 
 ### 9. Close sample log descriptors through the API
 POST {{api}}/api/v1/drill/release
+
+### 9b. DEMO: query the snapshot AFTER releasing the sample logs.
+###     It is still the frozen pre-rescue occupancy: released sample log
+###     paths and (if the client disconnected) old peer labels remain visible
+###     until the next normal-accept EMFILE replaces the snapshot.
+GET {{api}}/api/v1/drill/emfile-snapshot
 
 ### 10. New connection must now echo
 POST {{api}}/api/v1/probe
